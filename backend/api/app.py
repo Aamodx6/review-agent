@@ -13,6 +13,7 @@ from agents.base_agent import SpecialistAgent
 from core.config import Settings
 from core.exceptions import WebhookSignatureError
 from core.workflow_engine import WorkflowEngine
+from data.ingestion import FreshnessTracker, SourceFile, ingest_files
 from database.repository import InMemoryReviewRepository, ReviewRepository
 from economics.budget import BudgetGuard
 from economics.cost_repository import CostRepository, InMemoryCostRepository
@@ -22,9 +23,11 @@ from memory.embedder import DeterministicHashEmbedder, Embedder, OpenAIEmbedder
 from memory.tiger_client import InMemoryMemoryStore, MemoryStore
 from models.enums import AgentType, HitlStatus
 from models.webhook import PullRequestWebhook
+from observability.drift import detect_drift
 from observability.events import EventSink, InMemoryEventSink
 from orchestrator.langgraph_engine import LangGraphWorkflowEngine
 from reliability.idempotency import IdempotencyStore, InMemoryIdempotencyStore
+from security.guards import has_prompt_injection
 from tools.llm_client import LLMClient, OpenAILLMClient, RuleBasedFakeLLMClient
 from webhook_receiver.validator import verify_github_signature
 
@@ -38,11 +41,24 @@ class AppContainer:
     review_repo: ReviewRepository
     github: GitHubClient
     engine: WorkflowEngine
+    embedder: Embedder
+    memory: MemoryStore
+    freshness: FreshnessTracker
 
 
 class HitlDecisionBody(BaseModel):
     reviewer: str
     comment: str = ""
+
+
+class IngestFileItem(BaseModel):
+    path: str
+    content: str
+
+
+class IngestRequest(BaseModel):
+    repo: str
+    files: list[IngestFileItem]
 
 
 def build_default_container(settings: Settings | None = None) -> AppContainer:
@@ -95,6 +111,9 @@ def build_default_container(settings: Settings | None = None) -> AppContainer:
         review_repo=InMemoryReviewRepository(),
         github=github,
         engine=engine,
+        embedder=embedder,
+        memory=memory,
+        freshness=FreshnessTracker(),
     )
 
 
@@ -135,6 +154,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
         raw = json.loads(body.decode("utf-8"))
         pr = raw.get("pull_request", {})
+        diff_text = raw.get("diff", "")
+        if has_prompt_injection(diff_text) or has_prompt_injection(pr.get("title", "")):
+            raise HTTPException(status_code=400, detail="Potential prompt injection detected in PR payload")
         webhook = PullRequestWebhook(
             delivery_id=delivery_id,
             action=raw.get("action", "opened"),
@@ -142,7 +164,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             pr_number=pr["number"],
             head_sha=pr["head"]["sha"],
             title=pr.get("title", ""),
-            diff=raw.get("diff", ""),
+            diff=diff_text,
         )
         background_tasks.add_task(
             execute_review_job,
@@ -195,6 +217,26 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Review not found")
         return updated.model_dump(mode="json")
 
+    @app.post("/hitl/{review_id}/dispute")
+    async def dispute_hitl(review_id: UUID, body: HitlDecisionBody) -> dict[str, Any]:
+        updated = await deps.review_repo.decide_hitl(
+            review_id, status=HitlStatus.DISPUTED, reviewer=body.reviewer, comment=body.comment
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Review not found")
+        return updated.model_dump(mode="json")
+
+    @app.post("/memory/ingest")
+    async def ingest_repo_files(body: IngestRequest) -> dict[str, int]:
+        count = await ingest_files(
+            repo=body.repo,
+            files=[SourceFile(path=f.path, content=f.content) for f in body.files],
+            embedder=deps.embedder,
+            store=deps.memory,
+            freshness=deps.freshness,
+        )
+        return {"chunks_upserted": count}
+
     @app.get("/economics/health")
     async def economics_health() -> dict[str, Any]:
         return {
@@ -202,6 +244,14 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             "daily_budget_usd": deps.settings.daily_budget_usd,
             "agents": await deps.cost_repo.agent_health_summary(),
         }
+
+    @app.get("/economics/drift")
+    async def economics_drift() -> list[dict[str, Any]]:
+        feedback = getattr(deps.review_repo, "feedback", [])
+        return [
+            {"agent": a.agent, "rejection_rate": a.rejection_rate, "sample_count": a.sample_count}
+            for a in detect_drift(feedback)
+        ]
 
     return app
 
