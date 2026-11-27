@@ -87,11 +87,16 @@ def build_default_container(
         if cfg.openai_api_key and not cfg.openai_api_key.startswith("sk-...")
         else DeterministicHashEmbedder()
     )
-    llm_client: LLMClient = (
-        OpenAILLMClient(cfg.openai_api_key)
-        if cfg.openai_api_key and not cfg.openai_api_key.startswith("sk-...")
-        else RuleBasedFakeLLMClient()
-    )
+    if cfg.openrouter_api_key:
+        llm_client: LLMClient = OpenAILLMClient(
+            cfg.openrouter_api_key,
+            model=cfg.llm_model,
+            base_url=cfg.openrouter_base_url,
+        )
+    elif cfg.openai_api_key and not cfg.openai_api_key.startswith("sk-..."):
+        llm_client = OpenAILLMClient(cfg.openai_api_key)
+    else:
+        llm_client = RuleBasedFakeLLMClient()
     github: GitHubClient = (
         RestGitHubClient(cfg.github_token) if cfg.github_token else FakeGitHubClient()
     )

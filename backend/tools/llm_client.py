@@ -36,10 +36,15 @@ class LLMClient(Protocol):
 
 
 class OpenAILLMClient:
-    """Calls OpenAI Chat Completions with structured JSON output."""
+    """Calls OpenAI-compatible Chat Completions (OpenAI or OpenRouter) with JSON output."""
 
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini") -> None:
-        self._client = AsyncOpenAI(api_key=api_key)
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gpt-4o-mini",
+        base_url: str | None = None,
+    ) -> None:
+        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
         self._model = model
 
     async def review_diff(
