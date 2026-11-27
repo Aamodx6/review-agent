@@ -1,0 +1,209 @@
+"""FastAPI application wiring ingress, reviews, HITL, trace, and economics."""
+
+import json
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from agents.base_agent import SpecialistAgent
+from core.config import Settings
+from core.exceptions import WebhookSignatureError
+from core.workflow_engine import WorkflowEngine
+from database.repository import InMemoryReviewRepository, ReviewRepository
+from economics.budget import BudgetGuard
+from economics.cost_repository import CostRepository, InMemoryCostRepository
+from integrations.github_client import FakeGitHubClient, GitHubClient, RestGitHubClient
+from job_queue.arq_worker import execute_review_job
+from memory.embedder import DeterministicHashEmbedder, Embedder, OpenAIEmbedder
+from memory.tiger_client import InMemoryMemoryStore, MemoryStore
+from models.enums import AgentType, HitlStatus
+from models.webhook import PullRequestWebhook
+from observability.events import EventSink, InMemoryEventSink
+from orchestrator.langgraph_engine import LangGraphWorkflowEngine
+from reliability.idempotency import IdempotencyStore, InMemoryIdempotencyStore
+from tools.llm_client import LLMClient, OpenAILLMClient, RuleBasedFakeLLMClient
+from webhook_receiver.validator import verify_github_signature
+
+
+@dataclass
+class AppContainer:
+    settings: Settings
+    idempotency: IdempotencyStore
+    events: EventSink
+    cost_repo: CostRepository
+    review_repo: ReviewRepository
+    github: GitHubClient
+    engine: WorkflowEngine
+
+
+class HitlDecisionBody(BaseModel):
+    reviewer: str
+    comment: str = ""
+
+
+def build_default_container(settings: Settings | None = None) -> AppContainer:
+    cfg = settings or Settings()
+    events = InMemoryEventSink()
+    cost_repo = InMemoryCostRepository(events)
+    budget_guard = BudgetGuard(cost_repo, daily_cap_usd=cfg.daily_budget_usd)
+
+    embedder: Embedder = (
+        OpenAIEmbedder(cfg.openai_api_key)
+        if cfg.openai_api_key and not cfg.openai_api_key.startswith("sk-...")
+        else DeterministicHashEmbedder()
+    )
+    llm_client: LLMClient = (
+        OpenAILLMClient(cfg.openai_api_key)
+        if cfg.openai_api_key and not cfg.openai_api_key.startswith("sk-...")
+        else RuleBasedFakeLLMClient()
+    )
+    github: GitHubClient = (
+        RestGitHubClient(cfg.github_token) if cfg.github_token else FakeGitHubClient()
+    )
+    memory: MemoryStore = InMemoryMemoryStore()
+
+    specialists = {
+        agent_type: SpecialistAgent(
+            agent_type=agent_type,
+            budget_guard=budget_guard,
+            embedder=embedder,
+            memory_store=memory,
+            llm_client=llm_client,
+            event_sink=events,
+        )
+        for agent_type in (
+            AgentType.SECURITY,
+            AgentType.QUALITY,
+            AgentType.TESTS,
+            AgentType.DOCS,
+        )
+    }
+    engine = LangGraphWorkflowEngine(
+        specialists=specialists,
+        event_sink=events,
+        confidence_threshold=cfg.confidence_threshold,
+    )
+    return AppContainer(
+        settings=cfg,
+        idempotency=InMemoryIdempotencyStore(),
+        events=events,
+        cost_repo=cost_repo,
+        review_repo=InMemoryReviewRepository(),
+        github=github,
+        engine=engine,
+    )
+
+
+def create_app(container: AppContainer | None = None) -> FastAPI:
+    deps = container or build_default_container()
+    app = FastAPI(title="PR Review Agent", version="0.1.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.state.deps = deps
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/webhooks/github")
+    async def github_webhook(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        x_hub_signature_256: str | None = Header(default=None),
+        x_github_delivery: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        body = await request.body()
+        try:
+            verify_github_signature(deps.settings.github_webhook_secret, body, x_hub_signature_256)
+        except WebhookSignatureError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+        delivery_id = x_github_delivery or ""
+        if not delivery_id:
+            raise HTTPException(status_code=400, detail="Missing X-GitHub-Delivery header")
+
+        if await deps.idempotency.seen_or_mark(delivery_id):
+            return {"status": "duplicate_ignored", "delivery_id": delivery_id}
+
+        raw = json.loads(body.decode("utf-8"))
+        pr = raw.get("pull_request", {})
+        webhook = PullRequestWebhook(
+            delivery_id=delivery_id,
+            action=raw.get("action", "opened"),
+            repo=raw["repository"]["full_name"],
+            pr_number=pr["number"],
+            head_sha=pr["head"]["sha"],
+            title=pr.get("title", ""),
+            diff=raw.get("diff", ""),
+        )
+        background_tasks.add_task(
+            execute_review_job,
+            webhook,
+            engine=deps.engine,
+            repo=deps.review_repo,
+            github=deps.github,
+        )
+        return {"status": "queued", "delivery_id": delivery_id}
+
+    @app.get("/reviews")
+    async def list_reviews() -> list[dict[str, Any]]:
+        reviews = await deps.review_repo.list_reviews()
+        return [r.model_dump(mode="json") for r in reviews]
+
+    @app.get("/reviews/{review_id}")
+    async def get_review(review_id: UUID) -> dict[str, Any]:
+        review = await deps.review_repo.get_review(review_id)
+        if review is None:
+            raise HTTPException(status_code=404, detail="Review not found")
+        return review.model_dump(mode="json")
+
+    @app.get("/reviews/{review_id}/trace")
+    async def get_review_trace(review_id: UUID) -> list[dict[str, Any]]:
+        events = await deps.events.list_for_review(review_id)
+        return [e.model_dump(mode="json") for e in events]
+
+    @app.get("/hitl/queue")
+    async def list_hitl_queue() -> list[dict[str, Any]]:
+        return await deps.review_repo.list_hitl_queue()
+
+    @app.post("/hitl/{review_id}/approve")
+    async def approve_hitl(review_id: UUID, body: HitlDecisionBody) -> dict[str, Any]:
+        updated = await deps.review_repo.decide_hitl(
+            review_id, status=HitlStatus.APPROVED, reviewer=body.reviewer, comment=body.comment
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Review not found")
+        gh_id = await deps.github.post_review(updated)
+        updated = updated.model_copy(update={"github_review_id": gh_id})
+        await deps.review_repo.save_review(updated)
+        return updated.model_dump(mode="json")
+
+    @app.post("/hitl/{review_id}/reject")
+    async def reject_hitl(review_id: UUID, body: HitlDecisionBody) -> dict[str, Any]:
+        updated = await deps.review_repo.decide_hitl(
+            review_id, status=HitlStatus.REJECTED, reviewer=body.reviewer, comment=body.comment
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Review not found")
+        return updated.model_dump(mode="json")
+
+    @app.get("/economics/health")
+    async def economics_health() -> dict[str, Any]:
+        return {
+            "daily_spend_usd": round(await deps.cost_repo.daily_spend_usd(), 6),
+            "daily_budget_usd": deps.settings.daily_budget_usd,
+            "agents": await deps.cost_repo.agent_health_summary(),
+        }
+
+    return app
+
+
+app = create_app()

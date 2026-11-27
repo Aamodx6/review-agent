@@ -1,0 +1,113 @@
+"""End-to-end tests for LangGraph fan-out, HITL gate, webhook ingress, and API routes."""
+
+import hashlib
+import hmac
+import json
+
+from fastapi.testclient import TestClient
+
+from api.app import build_default_container, create_app
+from core.config import Settings
+from models.enums import AgentType, ReviewStatus, Severity
+from models.findings import Finding
+from orchestrator.aggregator import deduplicate_findings, evaluate_hitl_gate
+
+
+def _sign(secret: str, payload: bytes) -> str:
+    return "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def test_aggregator_deduplicates_and_escalates_critical() -> None:
+    f1 = Finding(
+        agent_type=AgentType.SECURITY,
+        severity=Severity.CRITICAL,
+        category="injection",
+        summary="SQLi",
+        file_path="app/db.py",
+        line_start=10,
+        line_end=12,
+        confidence=0.95,
+        rationale="Raw f-string SQL",
+    )
+    f2 = Finding(
+        agent_type=AgentType.QUALITY,
+        severity=Severity.MEDIUM,
+        category="style",
+        summary="String concat",
+        file_path="app/db.py",
+        line_start=10,
+        line_end=12,
+        confidence=0.70,
+        rationale="Concatenation",
+    )
+    deduped = deduplicate_findings([f2, f1])
+    assert len(deduped) == 1
+    assert deduped[0].agent_type == AgentType.SECURITY
+
+    status, conf, reason = evaluate_hitl_gate(deduped, confidence_threshold=0.75)
+    assert status == ReviewStatus.PENDING_HITL
+    assert conf == 0.95
+    assert reason is not None
+
+
+def test_webhook_hmac_idempotency_and_full_review_flow() -> None:
+    secret = "test-secret"
+    container = build_default_container(Settings(github_webhook_secret=secret))
+    app = create_app(container)
+
+    payload = json.dumps(
+        {
+            "action": "opened",
+            "repository": {"full_name": "acme/shop"},
+            "pull_request": {"number": 7, "title": "Add query", "head": {"sha": "deadbeef"}},
+            "diff": 'def run(uid):\n    return execute(f"SELECT * FROM users WHERE id={uid}")',
+        }
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        bad = client.post(
+            "/webhooks/github",
+            content=payload,
+            headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Delivery": "deliv-1"},
+        )
+        assert bad.status_code == 401
+
+        ok = client.post(
+            "/webhooks/github",
+            content=payload,
+            headers={"X-Hub-Signature-256": _sign(secret, payload), "X-GitHub-Delivery": "deliv-1"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["status"] == "queued"
+
+        dup = client.post(
+            "/webhooks/github",
+            content=payload,
+            headers={"X-Hub-Signature-256": _sign(secret, payload), "X-GitHub-Delivery": "deliv-1"},
+        )
+        assert dup.status_code == 200
+        assert dup.json()["status"] == "duplicate_ignored"
+
+        reviews = client.get("/reviews").json()
+        assert len(reviews) == 1
+        review_id = reviews[0]["review_id"]
+        assert reviews[0]["status"] == ReviewStatus.PENDING_HITL.value
+
+        queue = client.get("/hitl/queue").json()
+        assert len(queue) == 1
+
+        trace = client.get(f"/reviews/{review_id}/trace").json()
+        assert len(trace) >= 13  # 4 specialists * 3 events + 1 aggregator event
+
+        approved = client.post(
+            f"/hitl/{review_id}/approve",
+            json={"reviewer": "alice", "comment": "Confirmed SQLi"},
+        )
+        assert approved.status_code == 200
+        assert approved.json()["status"] == ReviewStatus.APPROVED.value
+        assert approved.json()["github_review_id"] is not None
+
+        econ = client.get("/economics/health").json()
+        assert econ["daily_spend_usd"] > 0
+        agents_by_name = {a["agent"]: a for a in econ["agents"]}
+        assert {"security", "quality", "tests", "docs"} <= agents_by_name.keys()
