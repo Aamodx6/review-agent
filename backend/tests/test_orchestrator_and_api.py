@@ -52,7 +52,7 @@ def test_aggregator_deduplicates_and_escalates_critical() -> None:
 
 def test_webhook_hmac_idempotency_and_full_review_flow() -> None:
     secret = "test-secret"
-    container = build_default_container(Settings(github_webhook_secret=secret))
+    container = build_default_container(Settings(_env_file=None, github_webhook_secret=secret))
     app = create_app(container)
 
     payload = json.dumps(

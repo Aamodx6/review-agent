@@ -1,10 +1,13 @@
 """FastAPI application wiring ingress, reviews, HITL, trace, and economics."""
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+import asyncpg
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -14,17 +17,23 @@ from core.config import Settings
 from core.exceptions import WebhookSignatureError
 from core.workflow_engine import WorkflowEngine
 from data.ingestion import FreshnessTracker, SourceFile, ingest_files
+from database.pool import create_tiger_pool
 from database.repository import InMemoryReviewRepository, ReviewRepository
+from database.tiger_repository import TigerReviewRepository
 from economics.budget import BudgetGuard
-from economics.cost_repository import CostRepository, InMemoryCostRepository
+from economics.cost_repository import (
+    CostRepository,
+    InMemoryCostRepository,
+    TigerCostRepository,
+)
 from integrations.github_client import FakeGitHubClient, GitHubClient, RestGitHubClient
 from job_queue.arq_worker import execute_review_job
 from memory.embedder import DeterministicHashEmbedder, Embedder, OpenAIEmbedder
-from memory.tiger_client import InMemoryMemoryStore, MemoryStore
+from memory.tiger_client import InMemoryMemoryStore, MemoryStore, TigerMemoryClient
 from models.enums import AgentType, HitlStatus
 from models.webhook import PullRequestWebhook
 from observability.drift import detect_drift
-from observability.events import EventSink, InMemoryEventSink
+from observability.events import EventSink, InMemoryEventSink, TigerEventSink
 from orchestrator.langgraph_engine import LangGraphWorkflowEngine
 from reliability.idempotency import IdempotencyStore, InMemoryIdempotencyStore
 from security.guards import has_prompt_injection
@@ -61,10 +70,16 @@ class IngestRequest(BaseModel):
     files: list[IngestFileItem]
 
 
-def build_default_container(settings: Settings | None = None) -> AppContainer:
+def build_default_container(
+    settings: Settings | None = None,
+    *,
+    pool: asyncpg.Pool | None = None,
+) -> AppContainer:
     cfg = settings or Settings()
-    events = InMemoryEventSink()
-    cost_repo = InMemoryCostRepository(events)
+    events: EventSink = TigerEventSink(pool) if pool else InMemoryEventSink()
+    cost_repo: CostRepository = (
+        TigerCostRepository(pool) if pool else InMemoryCostRepository(events)  # type: ignore[arg-type]
+    )
     budget_guard = BudgetGuard(cost_repo, daily_cap_usd=cfg.daily_budget_usd)
 
     embedder: Embedder = (
@@ -80,7 +95,8 @@ def build_default_container(settings: Settings | None = None) -> AppContainer:
     github: GitHubClient = (
         RestGitHubClient(cfg.github_token) if cfg.github_token else FakeGitHubClient()
     )
-    memory: MemoryStore = InMemoryMemoryStore()
+    memory: MemoryStore = TigerMemoryClient(pool) if pool else InMemoryMemoryStore()
+    review_repo: ReviewRepository = TigerReviewRepository(pool) if pool else InMemoryReviewRepository()
 
     specialists = {
         agent_type: SpecialistAgent(
@@ -108,7 +124,7 @@ def build_default_container(settings: Settings | None = None) -> AppContainer:
         idempotency=InMemoryIdempotencyStore(),
         events=events,
         cost_repo=cost_repo,
-        review_repo=InMemoryReviewRepository(),
+        review_repo=review_repo,
         github=github,
         engine=engine,
         embedder=embedder,
@@ -118,15 +134,31 @@ def build_default_container(settings: Settings | None = None) -> AppContainer:
 
 
 def create_app(container: AppContainer | None = None) -> FastAPI:
-    deps = container or build_default_container()
-    app = FastAPI(title="PR Review Agent", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        pool: asyncpg.Pool | None = None
+        if container is None:
+            cfg = Settings()
+            if "localhost" not in cfg.tiger_database_url and "127.0.0.1" not in cfg.tiger_database_url:
+                pool = await create_tiger_pool(cfg.tiger_database_url)
+                application.state.deps = build_default_container(cfg, pool=pool)
+        try:
+            yield
+        finally:
+            if pool is not None:
+                await pool.close()
+
+    app = FastAPI(title="PR Review Agent", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.state.deps = deps
+    app.state.deps = container or build_default_container()
+
+    def _deps() -> AppContainer:
+        return app.state.deps  # type: ignore[no-any-return]
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -139,6 +171,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         x_hub_signature_256: str | None = Header(default=None),
         x_github_delivery: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        deps = _deps()
         body = await request.body()
         try:
             verify_github_signature(deps.settings.github_webhook_secret, body, x_hub_signature_256)
@@ -177,27 +210,28 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.get("/reviews")
     async def list_reviews() -> list[dict[str, Any]]:
-        reviews = await deps.review_repo.list_reviews()
+        reviews = await _deps().review_repo.list_reviews()
         return [r.model_dump(mode="json") for r in reviews]
 
     @app.get("/reviews/{review_id}")
     async def get_review(review_id: UUID) -> dict[str, Any]:
-        review = await deps.review_repo.get_review(review_id)
+        review = await _deps().review_repo.get_review(review_id)
         if review is None:
             raise HTTPException(status_code=404, detail="Review not found")
         return review.model_dump(mode="json")
 
     @app.get("/reviews/{review_id}/trace")
     async def get_review_trace(review_id: UUID) -> list[dict[str, Any]]:
-        events = await deps.events.list_for_review(review_id)
+        events = await _deps().events.list_for_review(review_id)
         return [e.model_dump(mode="json") for e in events]
 
     @app.get("/hitl/queue")
     async def list_hitl_queue() -> list[dict[str, Any]]:
-        return await deps.review_repo.list_hitl_queue()
+        return await _deps().review_repo.list_hitl_queue()
 
     @app.post("/hitl/{review_id}/approve")
     async def approve_hitl(review_id: UUID, body: HitlDecisionBody) -> dict[str, Any]:
+        deps = _deps()
         updated = await deps.review_repo.decide_hitl(
             review_id, status=HitlStatus.APPROVED, reviewer=body.reviewer, comment=body.comment
         )
@@ -210,7 +244,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.post("/hitl/{review_id}/reject")
     async def reject_hitl(review_id: UUID, body: HitlDecisionBody) -> dict[str, Any]:
-        updated = await deps.review_repo.decide_hitl(
+        updated = await _deps().review_repo.decide_hitl(
             review_id, status=HitlStatus.REJECTED, reviewer=body.reviewer, comment=body.comment
         )
         if updated is None:
@@ -219,7 +253,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.post("/hitl/{review_id}/dispute")
     async def dispute_hitl(review_id: UUID, body: HitlDecisionBody) -> dict[str, Any]:
-        updated = await deps.review_repo.decide_hitl(
+        updated = await _deps().review_repo.decide_hitl(
             review_id, status=HitlStatus.DISPUTED, reviewer=body.reviewer, comment=body.comment
         )
         if updated is None:
@@ -228,6 +262,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.post("/memory/ingest")
     async def ingest_repo_files(body: IngestRequest) -> dict[str, int]:
+        deps = _deps()
         count = await ingest_files(
             repo=body.repo,
             files=[SourceFile(path=f.path, content=f.content) for f in body.files],
@@ -239,6 +274,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.get("/economics/health")
     async def economics_health() -> dict[str, Any]:
+        deps = _deps()
         return {
             "daily_spend_usd": round(await deps.cost_repo.daily_spend_usd(), 6),
             "daily_budget_usd": deps.settings.daily_budget_usd,
@@ -247,7 +283,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.get("/economics/drift")
     async def economics_drift() -> list[dict[str, Any]]:
-        feedback = getattr(deps.review_repo, "feedback", [])
+        feedback = getattr(_deps().review_repo, "feedback", [])
         return [
             {"agent": a.agent, "rejection_rate": a.rejection_rate, "sample_count": a.sample_count}
             for a in detect_drift(feedback)

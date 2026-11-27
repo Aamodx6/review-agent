@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from api.app import build_default_container, create_app
 from auth.dependencies import Role, require_role
+from core.config import Settings
 from data.ingestion import FreshnessTracker, SourceFile, ingest_files
 from evaluation.suite import run_regression_gate
 from memory.embedder import DeterministicHashEmbedder
@@ -71,7 +72,7 @@ async def test_data_ingestion_respects_freshness() -> None:
 
 
 async def test_evaluation_regression_gate_passes() -> None:
-    container = build_default_container()
+    container = build_default_container(Settings(_env_file=None))
     report = await run_regression_gate(container.engine, min_pass_rate=1.0)
     assert report.passed == report.total == 2
 
@@ -84,7 +85,7 @@ def test_drift_detection_and_ingest_endpoint() -> None:
     assert len(alerts) == 1
     assert alerts[0].agent == "quality"
 
-    app = create_app()
+    app = create_app(build_default_container(Settings(_env_file=None)))
     with TestClient(app) as client:
         res = client.post(
             "/memory/ingest",
