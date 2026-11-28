@@ -12,7 +12,7 @@ from observability.events import AgentEvent, EventSink
 from observability.workflow_context import current_review_id
 from prompts.registry import PromptRegistry
 from security.guards import mask_secrets
-from tools.llm_client import LLMClient
+from tools.llm_client import LLMClient, LLMResponse
 from tools.model_router import ModelRouter
 
 
@@ -56,12 +56,21 @@ class SpecialistAgent:
             context_snippets = [f"[{c.path}:{c.chunk_index}]\n{mask_secrets(c.content)}" for c in chunks]
             prompt = self._prompts.get(self.agent_type)
 
-            llm_resp = await self._llm.review_diff(
-                agent_type=self.agent_type,
-                system_prompt=prompt.system_prompt,
-                diff=safe_diff,
-                context_snippets=context_snippets,
-            )
+            try:
+                llm_resp = await self._llm.review_diff(
+                    agent_type=self.agent_type,
+                    system_prompt=prompt.system_prompt,
+                    diff=safe_diff,
+                    context_snippets=context_snippets,
+                )
+            except Exception:
+                llm_resp = LLMResponse(
+                    findings=[],
+                    model="fallback",
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_usd=0.0,
+                )
             latency_ms = int((time.monotonic() - start_ms) * 1000)
 
             await self._events.emit(

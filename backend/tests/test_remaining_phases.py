@@ -72,7 +72,7 @@ async def test_data_ingestion_respects_freshness() -> None:
 
 
 async def test_evaluation_regression_gate_passes() -> None:
-    container = build_default_container(Settings(_env_file=None))
+    container = build_default_container(Settings(openai_api_key="", openrouter_api_key=""))
     report = await run_regression_gate(container.engine, min_pass_rate=1.0)
     assert report.passed == report.total == 2
 
@@ -85,7 +85,7 @@ def test_drift_detection_and_ingest_endpoint() -> None:
     assert len(alerts) == 1
     assert alerts[0].agent == "quality"
 
-    app = create_app(build_default_container(Settings(_env_file=None)))
+    app = create_app(build_default_container(Settings(openai_api_key="", openrouter_api_key="")))
     with TestClient(app) as client:
         res = client.post(
             "/memory/ingest",

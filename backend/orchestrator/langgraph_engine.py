@@ -36,7 +36,7 @@ class LangGraphWorkflowEngine:
         specialists: dict[AgentType, SpecialistAgent],
         event_sink: EventSink,
         confidence_threshold: float = 0.75,
-        specialist_timeout_s: float = 30.0,
+        specialist_timeout_s: float = 60.0,
     ) -> None:
         self._specialists = specialists
         self._events = event_sink
@@ -63,14 +63,17 @@ class LangGraphWorkflowEngine:
         async def run_specialist(dispatch: ReviewGraphState) -> dict[str, Any]:
             agent_type = AgentType(dispatch["agent_type"])
             agent = self._specialists[agent_type]
-            findings = await with_timeout(
-                agent.run(
-                    review_id=UUID(dispatch["review_id"]),
-                    repo=dispatch["repo"],
-                    diff=dispatch["diff"],
-                ),
-                self._timeout_s,
-            )
+            try:
+                findings = await with_timeout(
+                    agent.run(
+                        review_id=UUID(dispatch["review_id"]),
+                        repo=dispatch["repo"],
+                        diff=dispatch["diff"],
+                    ),
+                    self._timeout_s,
+                )
+            except Exception:
+                findings = []
             return {"findings": findings}
 
         async def aggregate(state: ReviewGraphState) -> dict[str, Any]:

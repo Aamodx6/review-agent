@@ -5,9 +5,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
+import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -68,6 +69,14 @@ class IngestFileItem(BaseModel):
 class IngestRequest(BaseModel):
     repo: str
     files: list[IngestFileItem]
+
+
+class ManualReviewRequest(BaseModel):
+    repo: str
+    pr_number: int = 1
+    title: str = "Manual review"
+    head_sha: str = "manual"
+    diff: str
 
 
 def build_default_container(
@@ -193,6 +202,17 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         raw = json.loads(body.decode("utf-8"))
         pr = raw.get("pull_request", {})
         diff_text = raw.get("diff", "")
+        if not diff_text and pr.get("diff_url"):
+            try:
+                headers = {"User-Agent": "PR-Review-Agent"}
+                if deps.settings.github_token:
+                    headers["Authorization"] = f"Bearer {deps.settings.github_token}"
+                async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                    resp = await client.get(pr["diff_url"], headers=headers)
+                    if resp.status_code == 200:
+                        diff_text = resp.text
+            except Exception:
+                pass
         if has_prompt_injection(diff_text) or has_prompt_injection(pr.get("title", "")):
             raise HTTPException(status_code=400, detail="Potential prompt injection detected in PR payload")
         webhook = PullRequestWebhook(
@@ -217,6 +237,28 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     async def list_reviews() -> list[dict[str, Any]]:
         reviews = await _deps().review_repo.list_reviews()
         return [r.model_dump(mode="json") for r in reviews]
+
+    @app.post("/reviews/manual")
+    async def run_manual_review(body: ManualReviewRequest) -> dict[str, Any]:
+        if has_prompt_injection(body.diff) or has_prompt_injection(body.title):
+            raise HTTPException(status_code=400, detail="Potential prompt injection detected in PR payload")
+        deps = _deps()
+        webhook = PullRequestWebhook(
+            delivery_id=f"manual-{uuid4()}",
+            action="manual",
+            repo=body.repo,
+            pr_number=body.pr_number,
+            head_sha=body.head_sha,
+            title=body.title,
+            diff=body.diff,
+        )
+        result = await execute_review_job(
+            webhook,
+            engine=deps.engine,
+            repo=deps.review_repo,
+            github=deps.github,
+        )
+        return result.model_dump(mode="json")
 
     @app.get("/reviews/{review_id}")
     async def get_review(review_id: UUID) -> dict[str, Any]:

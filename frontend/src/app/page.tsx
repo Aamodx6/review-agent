@@ -9,6 +9,7 @@ interface Finding {
   summary: string;
   file_path: string;
   line_start: number;
+  suggestion?: string;
   confidence: number;
   rationale: string;
 }
@@ -46,6 +47,21 @@ export default function DashboardPage() {
   const [selectedTrace, setSelectedTrace] = useState<{ id: string; events: TraceEvent[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Manual Review state
+  const [reviewRepo, setReviewRepo] = useState("acme/shop");
+  const [prNumber, setPrNumber] = useState("1");
+  const [reviewTitle, setReviewTitle] = useState("Manual review");
+  const [diffText, setDiffText] = useState("");
+  const [runningReview, setRunningReview] = useState(false);
+  const [reviewMsg, setReviewMsg] = useState<string | null>(null);
+
+  // Ingest Repo state
+  const [ingestRepo, setIngestRepo] = useState("acme/shop");
+  const [ingestPath, setIngestPath] = useState("app/handler.py");
+  const [ingestContent, setIngestContent] = useState("");
+  const [ingesting, setIngesting] = useState(false);
+  const [ingestMsg, setIngestMsg] = useState<string | null>(null);
+
   async function refresh() {
     try {
       const [revRes, econRes] = await Promise.all([
@@ -65,7 +81,7 @@ export default function DashboardPage() {
     void refresh();
   }, []);
 
-  async function decideHitl(reviewId: string, action: "approve" | "reject") {
+  async function decideHitl(reviewId: string, action: "approve" | "reject" | "dispute") {
     await fetch(`${API}/hitl/${reviewId}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -79,12 +95,80 @@ export default function DashboardPage() {
     if (res.ok) setSelectedTrace({ id: reviewId, events: await res.json() });
   }
 
+  async function handleRunManualReview(e: React.FormEvent) {
+    e.preventDefault();
+    if (!diffText.trim()) return;
+    setRunningReview(true);
+    setReviewMsg(null);
+    try {
+      const res = await fetch(`${API}/reviews/manual`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: reviewRepo.trim() || "acme/shop",
+          pr_number: Math.max(1, Number.parseInt(prNumber, 10) || 1),
+          title: reviewTitle.trim() || "Manual review",
+          diff: diffText,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setReviewMsg(`Error: ${data.detail ?? "Review failed"}`);
+        return;
+      }
+      setReviewMsg(`Review ${data.status} (${data.findings.length} findings, conf ${Number(data.overall_confidence).toFixed(2)})`);
+      await refresh();
+      await loadTrace(data.review_id);
+    } catch (err) {
+      setReviewMsg(err instanceof Error ? `Error: ${err.message}` : "Request failed");
+    } finally {
+      setRunningReview(false);
+    }
+  }
+
+  async function handleIngestRepo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!ingestContent.trim() || !ingestPath.trim()) return;
+    setIngesting(true);
+    setIngestMsg(null);
+    try {
+      const res = await fetch(`${API}/memory/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: ingestRepo.trim() || "acme/shop",
+          files: [{ path: ingestPath.trim(), content: ingestContent }],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setIngestMsg(`Error: ${data.detail ?? "Ingest failed"}`);
+        return;
+      }
+      setIngestMsg(`Indexed ${data.chunks_upserted} chunk(s) into ${ingestRepo.trim()}`);
+    } catch (err) {
+      setIngestMsg(err instanceof Error ? `Error: ${err.message}` : "Ingest failed");
+    } finally {
+      setIngesting(false);
+    }
+  }
+
   const card: React.CSSProperties = {
     background: "#fff",
     border: "1px solid #e5e5e5",
     borderRadius: 8,
     padding: 16,
     marginBottom: 16,
+  };
+
+  const inputStyle: React.CSSProperties = {
+    width: "100%",
+    boxSizing: "border-box",
+    padding: "6px 8px",
+    border: "1px solid #d4d4d4",
+    borderRadius: 4,
+    fontFamily: "inherit",
+    fontSize: 14,
   };
 
   return (
@@ -116,7 +200,7 @@ export default function DashboardPage() {
                   <td>{a.agent}</td>
                   <td>{a.llm_calls}</td>
                   <td>${a.cost_usd.toFixed(5)}</td>
-                  <td>{a.p95_ms}</td>
+                  <td>{Math.round(a.p95_ms)}</td>
                 </tr>
               ))}
             </tbody>
@@ -124,10 +208,87 @@ export default function DashboardPage() {
         </section>
       )}
 
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+        <section style={card}>
+          <h2 style={{ marginTop: 0 }}>Run Manual Review</h2>
+          <form onSubmit={(e) => void handleRunManualReview(e)} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 8 }}>
+              <input
+                aria-label="Review Repo"
+                value={reviewRepo}
+                onChange={(e) => setReviewRepo(e.target.value)}
+                placeholder="owner/repo"
+                style={inputStyle}
+              />
+              <input
+                aria-label="PR Number"
+                type="number"
+                min={1}
+                value={prNumber}
+                onChange={(e) => setPrNumber(e.target.value)}
+                placeholder="PR #"
+                style={inputStyle}
+              />
+            </div>
+            <input
+              aria-label="PR Title"
+              value={reviewTitle}
+              onChange={(e) => setReviewTitle(e.target.value)}
+              placeholder="PR title"
+              style={inputStyle}
+            />
+            <textarea
+              aria-label="PR Diff"
+              rows={5}
+              value={diffText}
+              onChange={(e) => setDiffText(e.target.value)}
+              placeholder="Paste a PR diff or Python/JS snippet to review..."
+              style={{ ...inputStyle, fontFamily: "monospace", fontSize: 13 }}
+            />
+            <button type="submit" disabled={runningReview || !diffText.trim()} style={{ padding: "8px 12px", cursor: "pointer" }}>
+              {runningReview ? "Running Review..." : "Run Review"}
+            </button>
+            {reviewMsg && <p style={{ margin: 0, fontSize: 13, color: reviewMsg.startsWith("Error:") ? "#b91c1c" : "#166534" }}>{reviewMsg}</p>}
+          </form>
+        </section>
+
+        <section style={card}>
+          <h2 style={{ marginTop: 0 }}>Ingest Repo (RAG Context)</h2>
+          <form onSubmit={(e) => void handleIngestRepo(e)} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <input
+              aria-label="Ingest Repo"
+              value={ingestRepo}
+              onChange={(e) => setIngestRepo(e.target.value)}
+              placeholder="owner/repo"
+              style={inputStyle}
+            />
+            <input
+              aria-label="File Path"
+              value={ingestPath}
+              onChange={(e) => setIngestPath(e.target.value)}
+              placeholder="path/to/file.py"
+              style={inputStyle}
+            />
+            <textarea
+              aria-label="File Content"
+              rows={5}
+              value={ingestContent}
+              onChange={(e) => setIngestContent(e.target.value)}
+              placeholder="Paste existing file content to index into code_chunks..."
+              style={{ ...inputStyle, fontFamily: "monospace", fontSize: 13 }}
+            />
+            <button type="submit" disabled={ingesting || !ingestContent.trim() || !ingestPath.trim()} style={{ padding: "8px 12px", cursor: "pointer" }}>
+              {ingesting ? "Ingesting..." : "Ingest File"}
+            </button>
+            {ingestMsg && <p style={{ margin: 0, fontSize: 13, color: ingestMsg.startsWith("Error:") ? "#b91c1c" : "#166534" }}>{ingestMsg}</p>}
+          </form>
+        </section>
+      </div>
+
       <section style={card}>
         <h2 style={{ marginTop: 0 }}>Reviews &amp; HITL Queue ({reviews.length})</h2>
         {reviews.length === 0 ? (
-          <p style={{ color: "#666" }}>No reviews yet. Send a GitHub webhook to /webhooks/github.</p>
+          <p style={{ color: "#666" }}>No reviews yet. Run a manual review above or send a GitHub webhook to /webhooks/github.</p>
         ) : (
           reviews.map((r) => (
             <div key={r.review_id} style={{ borderTop: "1px solid #eee", padding: "12px 0" }}>
@@ -141,6 +302,7 @@ export default function DashboardPage() {
                     <>
                       <button onClick={() => void decideHitl(r.review_id, "approve")}>Approve</button>
                       <button onClick={() => void decideHitl(r.review_id, "reject")}>Reject</button>
+                      <button onClick={() => void decideHitl(r.review_id, "dispute")}>Dispute</button>
                     </>
                   )}
                 </div>
@@ -148,8 +310,12 @@ export default function DashboardPage() {
               {r.hitl_reason && <p style={{ margin: "4px 0", color: "#92400e" }}>HITL: {r.hitl_reason}</p>}
               <ul>
                 {r.findings.map((f) => (
-                  <li key={f.id}>
-                    <strong>[{f.severity} · {f.agent_type}]</strong> {f.file_path}:{f.line_start} — {f.summary} (conf {f.confidence.toFixed(2)})
+                  <li key={f.id} style={{ marginBottom: 6 }}>
+                    <div>
+                      <strong>[{f.severity} · {f.agent_type}]</strong> {f.file_path}:{f.line_start} — {f.summary} (conf {f.confidence.toFixed(2)})
+                    </div>
+                    {f.rationale && <div style={{ fontSize: 13, color: "#444" }}>Rationale: {f.rationale}</div>}
+                    {f.suggestion && <div style={{ fontSize: 13, color: "#1d4ed8" }}>Suggestion: {f.suggestion}</div>}
                   </li>
                 ))}
               </ul>
