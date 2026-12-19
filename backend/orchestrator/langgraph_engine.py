@@ -24,6 +24,7 @@ class ReviewGraphState(TypedDict):
     diff: str
     agent_type: NotRequired[str]
     findings: Annotated[list[Finding], operator.add]
+    failed_specialists: Annotated[list[str], operator.add]
     result: ReviewResult | None
 
 
@@ -63,23 +64,37 @@ class LangGraphWorkflowEngine:
         async def run_specialist(dispatch: ReviewGraphState) -> dict[str, Any]:
             agent_type = AgentType(dispatch["agent_type"])
             agent = self._specialists[agent_type]
+            review_id = UUID(dispatch["review_id"])
             try:
                 findings = await with_timeout(
                     agent.run(
-                        review_id=UUID(dispatch["review_id"]),
+                        review_id=review_id,
                         repo=dispatch["repo"],
                         diff=dispatch["diff"],
                     ),
                     self._timeout_s,
                 )
-            except Exception:
-                findings = []
+            except Exception as exc:  # noqa: BLE001
+                reason = f"{agent_type.value}: {type(exc).__name__}"
+                await self._events.emit(
+                    AgentEvent(
+                        review_id=review_id,
+                        agent=agent_type,
+                        event_type=EventType.ESCALATION,
+                        outcome="error",
+                        payload={"error_type": type(exc).__name__, "error": str(exc)},
+                    )
+                )
+                return {"findings": [], "failed_specialists": [reason]}
             return {"findings": findings}
 
         async def aggregate(state: ReviewGraphState) -> dict[str, Any]:
             deduped = deduplicate_findings(state.get("findings", []))
+            failed_specialists = state.get("failed_specialists", [])
             status, confidence, hitl_reason = evaluate_hitl_gate(
-                deduped, confidence_threshold=self._threshold
+                deduped,
+                confidence_threshold=self._threshold,
+                failed_specialists=failed_specialists,
             )
             review_id = UUID(state["review_id"])
             await self._events.emit(
@@ -93,7 +108,11 @@ class LangGraphWorkflowEngine:
                     ),
                     outcome=status.value,
                     confidence=confidence,
-                    payload={"finding_count": len(deduped), "hitl_reason": hitl_reason},
+                    payload={
+                        "finding_count": len(deduped),
+                        "hitl_reason": hitl_reason,
+                        "failed_specialists": failed_specialists,
+                    },
                 )
             )
             return {
@@ -125,6 +144,7 @@ class LangGraphWorkflowEngine:
             "head_sha": input_data["head_sha"],
             "diff": input_data["diff"],
             "findings": [],
+            "failed_specialists": [],
             "result": None,
         }
         config = {"configurable": {"thread_id": workflow_id}}

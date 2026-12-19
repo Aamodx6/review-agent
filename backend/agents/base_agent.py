@@ -12,7 +12,7 @@ from observability.events import AgentEvent, EventSink
 from observability.workflow_context import current_review_id
 from prompts.registry import PromptRegistry
 from security.guards import mask_secrets
-from tools.llm_client import LLMClient, LLMResponse
+from tools.llm_client import LLMClient
 from tools.model_router import ModelRouter
 
 
@@ -48,29 +48,35 @@ class SpecialistAgent:
             await self._events.emit(
                 AgentEvent(review_id=review_id, agent=self.agent_type, span_id=span_id, event_type=EventType.SPAN_START)
             )
-            await self._budget.check_or_raise()
-
-            safe_diff = mask_secrets(diff)
-            query_vec = await self._embedder.embed(safe_diff)
-            chunks = await self._memory.hybrid_search(repo, safe_diff, query_vec, limit=5)
-            context_snippets = [f"[{c.path}:{c.chunk_index}]\n{mask_secrets(c.content)}" for c in chunks]
-            prompt = self._prompts.get(self.agent_type)
-
             try:
+                await self._budget.check_or_raise()
+
+                safe_diff = mask_secrets(diff)
+                query_vec = await self._embedder.embed(safe_diff)
+                chunks = await self._memory.hybrid_search(repo, safe_diff, query_vec, limit=5)
+                context_snippets = [f"[{c.path}:{c.chunk_index}]\n{mask_secrets(c.content)}" for c in chunks]
+                prompt = self._prompts.get(self.agent_type)
+
                 llm_resp = await self._llm.review_diff(
                     agent_type=self.agent_type,
                     system_prompt=prompt.system_prompt,
                     diff=safe_diff,
                     context_snippets=context_snippets,
                 )
-            except Exception:
-                llm_resp = LLMResponse(
-                    findings=[],
-                    model="fallback",
-                    tokens_in=0,
-                    tokens_out=0,
-                    cost_usd=0.0,
+            except Exception as exc:
+                latency_ms = int((time.monotonic() - start_ms) * 1000)
+                await self._events.emit(
+                    AgentEvent(
+                        review_id=review_id,
+                        agent=self.agent_type,
+                        span_id=span_id,
+                        event_type=EventType.SPAN_END,
+                        latency_ms=latency_ms,
+                        outcome="error",
+                        payload={"error_type": type(exc).__name__, "error": str(exc)},
+                    )
                 )
+                raise
             latency_ms = int((time.monotonic() - start_ms) * 1000)
 
             await self._events.emit(
