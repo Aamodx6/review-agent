@@ -21,6 +21,8 @@ class ReviewRepository(Protocol):
         self, review_id: UUID, *, status: HitlStatus, reviewer: str, comment: str = ""
     ) -> ReviewResult | None: ...
 
+    async def list_feedback(self) -> list[dict[str, Any]]: ...
+
 
 class InMemoryReviewRepository:
     """In-memory relational truth store for tests and local single-process dev."""
@@ -70,13 +72,20 @@ class InMemoryReviewRepository:
         )
         updated = review.model_copy(update={"status": new_status})
         self._reviews[review_id] = updated
-        self.feedback.append(
-            {
-                "review_id": str(review_id),
-                "verdict": status.value,
-                "reviewer": reviewer,
-                "comment": comment,
-                "created_at": datetime.now(UTC).isoformat(),
-            }
-        )
+        agents = sorted({f.agent_type.value for f in review.findings}) or ["unknown"]
+        created_at = datetime.now(UTC).isoformat()
+        for agent in agents:
+            self.feedback.append(
+                {
+                    "review_id": str(review_id),
+                    "agent": agent,
+                    "verdict": status.value,
+                    "reviewer": reviewer,
+                    "comment": comment,
+                    "created_at": created_at,
+                }
+            )
         return updated
+
+    async def list_feedback(self) -> list[dict[str, Any]]:
+        return list(self.feedback)

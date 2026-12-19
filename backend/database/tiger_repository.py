@@ -148,6 +148,39 @@ class TigerReviewRepository:
             )
         return await self.get_review(review_id)
 
+    async def list_feedback(self) -> list[dict[str, Any]]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    hf.review_id,
+                    COALESCE(fr_finding.agent_type, fr_review.agent_type, 'unknown') AS agent,
+                    hf.verdict,
+                    hf.author AS reviewer,
+                    hf.comment,
+                    hf.created_at
+                FROM hitl_feedback hf
+                LEFT JOIN finding_records fr_finding ON fr_finding.id = hf.finding_id
+                LEFT JOIN LATERAL (
+                    SELECT DISTINCT agent_type
+                    FROM finding_records
+                    WHERE review_id = hf.review_id
+                ) fr_review ON hf.finding_id IS NULL
+                ORDER BY hf.created_at DESC
+                """
+            )
+        return [
+            {
+                "review_id": str(r["review_id"]),
+                "agent": r["agent"],
+                "verdict": r["verdict"],
+                "reviewer": r["reviewer"],
+                "comment": r["comment"] or "",
+                "created_at": r["created_at"].isoformat() if r["created_at"] else "",
+            }
+            for r in rows
+        ]
+
     @staticmethod
     def _to_result(row: asyncpg.Record, f_rows: list[asyncpg.Record]) -> ReviewResult:
         findings = [
