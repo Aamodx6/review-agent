@@ -330,7 +330,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @app.get("/economics/drift")
     async def economics_drift() -> list[dict[str, Any]]:
-        feedback = getattr(_deps().review_repo, "feedback", [])
+        feedback = await _deps().review_repo.list_feedback()
         return [
             {"agent": a.agent, "rejection_rate": a.rejection_rate, "sample_count": a.sample_count}
             for a in detect_drift(feedback)
