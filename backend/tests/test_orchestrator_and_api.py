@@ -1,16 +1,27 @@
 """End-to-end tests for LangGraph fan-out, HITL gate, webhook ingress, and API routes."""
 
+import asyncio
 import hashlib
 import hmac
 import json
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from agents.base_agent import SpecialistAgent
 from api.app import build_default_container, create_app
 from core.config import Settings
-from models.enums import AgentType, ReviewStatus, Severity
+from economics.budget import BudgetGuard
+from economics.cost_repository import InMemoryCostRepository
+from integrations.github_client import FakeGitHubClient
+from memory.embedder import DeterministicHashEmbedder
+from memory.tiger_client import InMemoryMemoryStore
+from models.enums import AgentType, EventType, ReviewStatus, Severity
 from models.findings import Finding
+from observability.events import InMemoryEventSink
 from orchestrator.aggregator import deduplicate_findings, evaluate_hitl_gate
+from orchestrator.langgraph_engine import LangGraphWorkflowEngine
+from tools.llm_client import LLMClient, LLMResponse
 
 
 def _sign(secret: str, payload: bytes) -> str:
@@ -161,3 +172,213 @@ def test_manual_review_and_prompt_injection_guard() -> None:
         reviews = client.get("/reviews").json()
         assert len(reviews) == 1
         assert reviews[0]["review_id"] == body["review_id"]
+
+
+def _build_engine_with_clients(
+    clients: dict[AgentType, LLMClient],
+    *,
+    timeout_s: float = 60.0,
+) -> tuple[LangGraphWorkflowEngine, InMemoryEventSink]:
+    sink = InMemoryEventSink()
+    guard = BudgetGuard(InMemoryCostRepository(sink), daily_cap_usd=10.0)
+    specialists = {
+        at: SpecialistAgent(
+            agent_type=at,
+            budget_guard=guard,
+            embedder=DeterministicHashEmbedder(),
+            memory_store=InMemoryMemoryStore(),
+            llm_client=client,
+            event_sink=sink,
+        )
+        for at, client in clients.items()
+    }
+    engine = LangGraphWorkflowEngine(
+        specialists=specialists,
+        event_sink=sink,
+        specialist_timeout_s=timeout_s,
+    )
+    return engine, sink
+
+
+def test_evaluate_hitl_gate_fails_closed_on_specialist_failure() -> None:
+    status, conf, reason = evaluate_hitl_gate([], failed_specialists=["security: TimeoutError"])
+    assert status == ReviewStatus.PENDING_HITL
+    assert conf == 0.0
+    assert reason is not None
+    assert "security: TimeoutError" in reason
+
+    crit = Finding(
+        agent_type=AgentType.SECURITY,
+        severity=Severity.CRITICAL,
+        category="injection",
+        summary="SQLi",
+        file_path="app/db.py",
+        line_start=1,
+        line_end=1,
+        confidence=0.9,
+        rationale="Raw SQL",
+    )
+    status, conf, reason = evaluate_hitl_gate([crit], failed_specialists=["docs: RuntimeError"])
+    assert status == ReviewStatus.PENDING_HITL
+    assert conf == 0.9
+    assert reason is not None
+    assert "docs: RuntimeError" in reason
+    assert "critical finding" in reason
+
+
+def test_budget_exhaustion_escalates_to_hitl_without_posting() -> None:
+    container = build_default_container(
+        Settings(
+            daily_budget_usd=0.0,
+            github_token="",
+            openai_api_key="",
+            openrouter_api_key="",
+        )
+    )
+    with TestClient(create_app(container)) as client:
+        res = client.post(
+            "/reviews/manual",
+            json={
+                "repo": "acme/shop",
+                "pr_number": 101,
+                "title": "Add user lookup",
+                "diff": 'def run(uid):\n    return execute(f"SELECT * FROM users WHERE id={uid}")',
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == ReviewStatus.PENDING_HITL.value
+        assert body["overall_confidence"] == 0.0
+        assert body["github_review_id"] is None
+        assert "BudgetExceededError" in body["hitl_reason"]
+        assert len(client.get("/hitl/queue").json()) == 1
+        assert isinstance(container.github, FakeGitHubClient)
+        assert container.github.posted == []
+
+
+async def test_llm_outage_escalates_to_hitl_and_emits_error_events() -> None:
+    class FailingLLMClient:
+        async def review_diff(
+            self,
+            *,
+            agent_type: AgentType,
+            system_prompt: str,
+            diff: str,
+            context_snippets: list[str],
+        ) -> LLMResponse:
+            raise RuntimeError("503 upstream unavailable")
+
+    all_agents = (AgentType.SECURITY, AgentType.QUALITY, AgentType.TESTS, AgentType.DOCS)
+    engine, sink = _build_engine_with_clients({at: FailingLLMClient() for at in all_agents})
+    rid = uuid4()
+    out = await engine.run(
+        str(rid),
+        {
+            "review_id": str(rid),
+            "repo": "acme/shop",
+            "pr_number": 102,
+            "head_sha": "abc123",
+            "diff": "def run(uid):\n    return eval(uid)",
+        },
+    )
+    result = out["result"]
+    assert result.status == ReviewStatus.PENDING_HITL
+    assert result.overall_confidence == 0.0
+    assert result.hitl_reason is not None
+    assert "RuntimeError" in result.hitl_reason
+
+    events = await sink.list_for_review(rid)
+    span_ends = [e for e in events if e.event_type == EventType.SPAN_END and e.outcome == "error"]
+    escalations = [
+        e for e in events if e.event_type == EventType.ESCALATION and e.outcome == "error"
+    ]
+    assert len(span_ends) == 4
+    assert len(escalations) == 4
+
+
+async def test_specialist_timeout_escalates_to_hitl() -> None:
+    class SlowLLMClient:
+        async def review_diff(
+            self,
+            *,
+            agent_type: AgentType,
+            system_prompt: str,
+            diff: str,
+            context_snippets: list[str],
+        ) -> LLMResponse:
+            await asyncio.sleep(1.0)
+            return LLMResponse(findings=[], model="slow", tokens_in=1, tokens_out=1, cost_usd=0.0)
+
+    all_agents = (AgentType.SECURITY, AgentType.QUALITY, AgentType.TESTS, AgentType.DOCS)
+    engine, _ = _build_engine_with_clients(
+        {at: SlowLLMClient() for at in all_agents},
+        timeout_s=0.001,
+    )
+    rid = uuid4()
+    out = await engine.run(
+        str(rid),
+        {
+            "review_id": str(rid),
+            "repo": "acme/shop",
+            "pr_number": 103,
+            "head_sha": "abc123",
+            "diff": "def ok():\n    pass",
+        },
+    )
+    result = out["result"]
+    assert result.status == ReviewStatus.PENDING_HITL
+    assert result.overall_confidence == 0.0
+    assert result.hitl_reason is not None
+    assert "TimeoutError" in result.hitl_reason
+
+
+async def test_partial_specialist_failure_escalates_to_hitl() -> None:
+    class CleanLLMClient:
+        async def review_diff(
+            self,
+            *,
+            agent_type: AgentType,
+            system_prompt: str,
+            diff: str,
+            context_snippets: list[str],
+        ) -> LLMResponse:
+            return LLMResponse(findings=[], model="clean", tokens_in=1, tokens_out=1, cost_usd=0.0)
+
+    class FailingLLMClient:
+        async def review_diff(
+            self,
+            *,
+            agent_type: AgentType,
+            system_prompt: str,
+            diff: str,
+            context_snippets: list[str],
+        ) -> LLMResponse:
+            raise RuntimeError("security backend down")
+
+    engine, _ = _build_engine_with_clients(
+        {
+            AgentType.SECURITY: FailingLLMClient(),
+            AgentType.QUALITY: CleanLLMClient(),
+            AgentType.TESTS: CleanLLMClient(),
+            AgentType.DOCS: CleanLLMClient(),
+        }
+    )
+    rid = uuid4()
+    out = await engine.run(
+        str(rid),
+        {
+            "review_id": str(rid),
+            "repo": "acme/shop",
+            "pr_number": 104,
+            "head_sha": "abc123",
+            "diff": "def ok():\n    pass",
+        },
+    )
+    result = out["result"]
+    assert result.status == ReviewStatus.PENDING_HITL
+    assert result.overall_confidence == 0.0
+    assert result.hitl_reason is not None
+    assert "security: RuntimeError" in result.hitl_reason
+    assert "quality:" not in result.hitl_reason
+    assert "tests:" not in result.hitl_reason
+    assert "docs:" not in result.hitl_reason

@@ -19,8 +19,18 @@ def evaluate_hitl_gate(
     findings: list[Finding],
     *,
     confidence_threshold: float = 0.75,
+    failed_specialists: list[str] | None = None,
 ) -> tuple[ReviewStatus, float, str | None]:
     """Compute overall confidence and decide auto-post vs. HITL escalation."""
+    if failed_specialists:
+        overall_confidence = (
+            0.0 if not findings else sum(f.confidence for f in findings) / len(findings)
+        )
+        reason = f"Incomplete review: specialist(s) failed ({', '.join(failed_specialists)})"
+        if any(f.severity == Severity.CRITICAL for f in findings):
+            reason += "; critical finding requires human review"
+        return ReviewStatus.PENDING_HITL, overall_confidence, reason
+
     if not findings:
         return ReviewStatus.POSTED, 1.0, None
 
