@@ -50,6 +50,53 @@ def test_aggregator_deduplicates_and_escalates_critical() -> None:
     assert reason is not None
 
 
+def test_deduplicate_findings_prefers_severity_over_confidence() -> None:
+    critical = Finding(
+        agent_type=AgentType.SECURITY,
+        severity=Severity.CRITICAL,
+        category="injection",
+        summary="SQLi",
+        file_path="app/db.py",
+        line_start=10,
+        line_end=12,
+        confidence=0.88,
+        rationale="Raw f-string SQL",
+    )
+    low = Finding(
+        agent_type=AgentType.DOCS,
+        severity=Severity.LOW,
+        category="docstring",
+        summary="Missing docstring",
+        file_path="app/db.py",
+        line_start=10,
+        line_end=12,
+        confidence=0.95,
+        rationale="Function lacks docstring",
+    )
+
+    for ordered in ([low, critical], [critical, low]):
+        deduped = deduplicate_findings(ordered)
+        assert len(deduped) == 1
+        assert deduped[0].severity == Severity.CRITICAL
+        assert deduped[0].agent_type == AgentType.SECURITY
+
+        status, conf, reason = evaluate_hitl_gate(deduped, confidence_threshold=0.75)
+        assert status == ReviewStatus.PENDING_HITL
+        assert conf == 0.88
+        assert reason is not None
+
+    # Same severity breaks ties by confidence.
+    med_low_conf = critical.model_copy(update={"severity": Severity.MEDIUM, "confidence": 0.70})
+    med_high_conf = low.model_copy(update={"severity": Severity.MEDIUM, "confidence": 0.90})
+    same_sev = deduplicate_findings([med_low_conf, med_high_conf])
+    assert len(same_sev) == 1
+    assert same_sev[0].confidence == 0.90
+
+    # Non-overlapping line ranges are kept independently.
+    other_line = low.model_copy(update={"line_start": 20, "line_end": 22})
+    assert len(deduplicate_findings([critical, other_line])) == 2
+
+
 def test_webhook_hmac_idempotency_and_full_review_flow() -> None:
     secret = "test-secret"
     container = build_default_container(

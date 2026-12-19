@@ -3,14 +3,28 @@
 from models.enums import ReviewStatus, Severity
 from models.findings import Finding
 
+_SEVERITY_RANK: dict[Severity, int] = {
+    Severity.INFO: 0,
+    Severity.LOW: 1,
+    Severity.MEDIUM: 2,
+    Severity.HIGH: 3,
+    Severity.CRITICAL: 4,
+}
+
 
 def deduplicate_findings(findings: list[Finding]) -> list[Finding]:
-    """Keep highest-confidence finding per (file_path, line_start, line_end)."""
+    """Keep highest-severity (then highest-confidence) finding per (file_path, line_start, line_end)."""
     by_loc: dict[tuple[str, int, int], Finding] = {}
     for finding in findings:
         key = (finding.file_path, finding.line_start, finding.line_end)
         existing = by_loc.get(key)
-        if existing is None or finding.confidence > existing.confidence:
+        if existing is None or (
+            _SEVERITY_RANK[finding.severity],
+            finding.confidence,
+        ) > (
+            _SEVERITY_RANK[existing.severity],
+            existing.confidence,
+        ):
             by_loc[key] = finding
     return list(by_loc.values())
 
